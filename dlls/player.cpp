@@ -275,6 +275,7 @@ int gmsgStatusIcon = 0;
 
 int gmsgRandomGibs = 0;
 int gmsgMuzzleLight = 0;
+int gmsgLightCone = 0;
 int gmsgCustomBeam = 0;
 int gmsgSprite = 0;
 int gmsgSpriteTrail = 0;
@@ -411,6 +412,7 @@ void LinkUserMessages()
 
 	gmsgRandomGibs = REG_USER_MSG( "RandomGibs", 27 );
 	gmsgMuzzleLight = REG_USER_MSG( "MuzzleLight", 6 );
+	gmsgLightCone = REG_USER_MSG( "LightCone", -1 );
 	gmsgCustomBeam = REG_USER_MSG( "CustomBeam", -1 );
 	gmsgSprite = REG_USER_MSG( "Sprite", 25 );
 	gmsgSpriteTrail = REG_USER_MSG( "SpriteTrail", 27 );

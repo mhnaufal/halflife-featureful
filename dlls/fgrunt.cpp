@@ -254,6 +254,8 @@ public:
 
 	// Glow on the lamp + visible beam to the lit spot - see UpdateLightGlow().
 	EHANDLE	m_hLightGlow;
+	Vector	m_vecLastLampPos;
+	float	m_flLastLampTime = 0.0f;
 	int		m_iLightBeamSprite = 0;
 	int		m_iNvgBeamSprite = 0;
 	void	UpdateLightGlow();
@@ -1387,8 +1389,12 @@ bool CHFGrunt::ShouldAnticipateLanding()
 // the same index in both hgrunt_opfor models; bone indices differ.
 //=========================================================
 #define FG_SHOULDER_LIGHT_ATTACHMENT	2
-#define FG_SHOULDER_LIGHT_RIGHT			0.0f		// units to his right; 0 = centred on the head
-#define FG_SHOULDER_LIGHT_UP			2.0f		// relative to the head bone
+#define FG_NVG_LAMP_FORWARD			5.0f
+#define FG_NVG_LAMP_RIGHT			0.0f
+#define FG_NVG_LAMP_UP				8.0f
+#define FG_FLASHLIGHT_LAMP_FORWARD	2.0f
+#define FG_FLASHLIGHT_LAMP_RIGHT	9.0f
+#define FG_FLASHLIGHT_LAMP_UP		-4.0f
 #define FG_SHOULDER_LIGHT_RANGE			800.0f		// how far the facing beam reaches
 #define FG_SHOULDER_LIGHT_TILT			0.6f		// downward tilt (~31 degrees): lands ~90 units ahead
 #define FG_SHOULDER_LIGHT_LIFT			8.0f		// keep the light this far off the surface
@@ -1407,15 +1413,25 @@ bool CHFGrunt::ShouldAnticipateLanding()
 
 // Lamp glow: a sprite attached to the head. Beam: a faint additive shaft from the head to the lit spot.
 #define FG_LIGHT_GLOW_SPRITE			"sprites/glow02.spr"
-#define FG_LIGHT_GLOW_SCALE				0.45f
+#define FG_LIGHT_GLOW_SCALE			0.12f
 #define FG_FLASHLIGHT_GLOW_BRIGHTNESS	120
 #define FG_NVG_GLOW_BRIGHTNESS			80
-#define FG_FLASHLIGHT_BEAM_SPRITE	"sprites/spotlight01.spr"	// funnel-shaped; other options: flare1.spr, flare3.spr
-#define FG_NVG_BEAM_SPRITE			"sprites/spotlight02.spr"
+#define FG_FLASHLIGHT_BEAM_SPRITE	"sprites/flare1.spr"
+#define FG_NVG_BEAM_SPRITE			"sprites/flare1.spr"
 #define FG_LIGHT_BEAM_WIDTH_PER_UNIT	0.8f
 #define FG_LIGHT_BEAM_WIDTH_MIN			20
 #define FG_LIGHT_BEAM_WIDTH_MAX			200
-#define FG_LIGHT_BEAM_BRIGHTNESS		20
+#define FG_LIGHT_BEAM_BRIGHTNESS	20
+
+// Cone: extra rays from the head to points on a circle around the lit spot. The circle is
+// perpendicular to the beam, with radius = beam length * tan(half angle), so the cone keeps
+// the same angle at any distance. Costs one network message per ray, per update.
+// Set FG_LIGHT_CONE_RAYS to 0 for the single beam only.
+#define FG_LIGHT_CONE_ALPHA				60	// flashlight solid cone: opacity at the lamp, 0-255
+#define FG_LIGHT_CONE_RAYS				6
+#define FG_LIGHT_CONE_HALF_ANGLE		14.0f	// degrees
+#define FG_LIGHT_CONE_RAY_WIDTH			25		// in 0.1 units
+#define FG_LIGHT_CONE_RAY_BRIGHTNESS	12
 
 // Full-strength colours for the glow and the beam (the dlight colours above are halved).
 #define FG_FLASHLIGHT_FX_R			255
@@ -1430,6 +1446,27 @@ bool CHFGrunt::ShouldAnticipateLanding()
 #define FG_SHOULDER_LIGHT_LIT_ABOVE				50
 #define FG_SHOULDER_LIGHT_CHECK_EVERY			0.5f
 #define FG_SHOULDER_LIGHT_MIN_TOGGLE			1.5f
+
+static void SendHeadBeam(int headAttachment, const Vector& vecEnd, const Vector& vecPvsOrigin,
+	int sprite, int width, int r, int g, int b, int brightness)
+{
+	MESSAGE_BEGIN(MSG_PVS, SVC_TEMPENTITY, vecPvsOrigin);
+	WRITE_BYTE(TE_BEAMENTPOINT);
+	WRITE_SHORT(headAttachment);
+	WRITE_VECTOR(vecEnd);
+	WRITE_SHORT(sprite);
+	WRITE_BYTE(0);	// start frame
+	WRITE_BYTE(0);	// framerate
+	WRITE_BYTE(2);	// life * 10
+	WRITE_BYTE(width);
+	WRITE_BYTE(0);	// noise
+	WRITE_BYTE(r);
+	WRITE_BYTE(g);
+	WRITE_BYTE(b);
+	WRITE_BYTE(brightness);
+	WRITE_BYTE(0);	// scroll speed
+	MESSAGE_END();
+}
 
 void CHFGrunt::UpdateLightGlow()
 {
@@ -1458,7 +1495,9 @@ void CHFGrunt::UpdateLightGlow()
 		nvg ? FG_NVG_FX_B : FG_FLASHLIGHT_FX_B,
 		nvg ? FG_NVG_GLOW_BRIGHTNESS : FG_FLASHLIGHT_GLOW_BRIGHTNESS, kRenderFxNoDissipation);
 	pSprite->SetScale(FG_LIGHT_GLOW_SCALE);
-	pSprite->SetAttachment(edict(), FG_SHOULDER_LIGHT_ATTACHMENT + 1);
+	// Free sprite: UpdateShoulderLight() places it and gives it velocity so the engine moves it smoothly.
+	pSprite->pev->movetype = MOVETYPE_NOCLIP;
+	pSprite->pev->solid = SOLID_NOT;
 	pSprite->pev->spawnflags |= SF_SPRITE_TRANSIT;
 
 	m_hLightGlow = pSprite;
@@ -1489,14 +1528,26 @@ void CHFGrunt::UpdateShoulderLight()
 	if (vecAnchor.Length() < 1.0f)
 		vecAnchor = pev->origin + Vector(0, 0, 54); // model has no such attachment
 
+	const bool nvg = (m_iHead == FG_HEAD_MASK);
+
 	UTIL_MakeVectors(pev->angles);
 	const Vector vecSource = vecAnchor
-		+ gpGlobals->v_right * FG_SHOULDER_LIGHT_RIGHT
-		+ gpGlobals->v_up * FG_SHOULDER_LIGHT_UP;
+		+ gpGlobals->v_forward * (nvg ? FG_NVG_LAMP_FORWARD : FG_FLASHLIGHT_LAMP_FORWARD)
+		+ gpGlobals->v_right * (nvg ? FG_NVG_LAMP_RIGHT : FG_FLASHLIGHT_LAMP_RIGHT)
+		+ gpGlobals->v_up * (nvg ? FG_NVG_LAMP_UP : FG_FLASHLIGHT_LAMP_UP);
 
-	// Mask heads: the light comes from the mask itself, so it stays on the way he faces
-	// and never swings towards his target. Only the flashlight does that.
-	const bool nvg = (m_iHead == FG_HEAD_MASK);
+	CBaseEntity* pLamp = m_hLightGlow;
+	if (pLamp)
+	{
+		const float flDelta = gpGlobals->time - m_flLastLampTime;
+		Vector vecLampVelocity(0, 0, 0);
+		if (m_flLastLampTime > 0.0f && flDelta > 0.001f && flDelta < 0.5f)
+			vecLampVelocity = (vecSource - m_vecLastLampPos) / flDelta;
+		UTIL_SetOrigin(pLamp->pev, vecSource);
+		pLamp->pev->velocity = vecLampVelocity;
+		m_vecLastLampPos = vecSource;
+		m_flLastLampTime = gpGlobals->time;
+	}
 
 	Vector vecLight = vecSource;
 	bool found = false;
@@ -1539,22 +1590,50 @@ void CHFGrunt::UpdateShoulderLight()
 	// Visible shaft from the lamp to the lit spot. TE_BEAMENTPOINT follows the head attachment
 	// on the client, so the start doesn't lag. Not keyed: life is twice the send interval,
 	// so two overlap at any moment (the brightness below is chosen with that in mind).
-	MESSAGE_BEGIN(MSG_PVS, SVC_TEMPENTITY, vecSource);
-	WRITE_BYTE(TE_BEAMENTPOINT);
-	WRITE_SHORT(entindex() + 0x1000 * (FG_SHOULDER_LIGHT_ATTACHMENT + 1));
-	WRITE_VECTOR(vecLight);
-	WRITE_SHORT(nvg ? m_iNvgBeamSprite : m_iLightBeamSprite);
-	WRITE_BYTE(0);	// start frame
-	WRITE_BYTE(0);	// framerate
-	WRITE_BYTE(2);	// life * 10
-	WRITE_BYTE(beamWidth);
-	WRITE_BYTE(0);	// noise
-	WRITE_BYTE(nvg ? FG_NVG_FX_R : FG_FLASHLIGHT_FX_R);
-	WRITE_BYTE(nvg ? FG_NVG_FX_G : FG_FLASHLIGHT_FX_G);
-	WRITE_BYTE(nvg ? FG_NVG_FX_B : FG_FLASHLIGHT_FX_B);
-	WRITE_BYTE(FG_LIGHT_BEAM_BRIGHTNESS);
-	WRITE_BYTE(0);	// scroll speed
-	MESSAGE_END();
+	// Visible shaft from the lamp to the lit spot, plus the cone rays around it.
+	const int beamSprite = nvg ? m_iNvgBeamSprite : m_iLightBeamSprite;
+	const int fxR = nvg ? FG_NVG_FX_R : FG_FLASHLIGHT_FX_R;
+	const int fxG = nvg ? FG_NVG_FX_G : FG_FLASHLIGHT_FX_G;
+	const int fxB = nvg ? FG_NVG_FX_B : FG_FLASHLIGHT_FX_B;
+	const int headAttachment = pLamp ? pLamp->entindex() : entindex() + 0x1000 * (FG_SHOULDER_LIGHT_ATTACHMENT + 1);
+
+	// Flashlight: a solid cone drawn by the client (cl_dll LightCone), starting at the lamp entity.
+	if (!nvg && pLamp)
+	{
+		extern int gmsgLightCone;
+		MESSAGE_BEGIN(MSG_PVS, gmsgLightCone, vecSource);
+		WRITE_SHORT(pLamp->entindex());
+		WRITE_COORD(vecLight.x);
+		WRITE_COORD(vecLight.y);
+		WRITE_COORD(vecLight.z);
+		WRITE_BYTE(fxR);
+		WRITE_BYTE(fxG);
+		WRITE_BYTE(fxB);
+		WRITE_BYTE(FG_LIGHT_CONE_ALPHA);
+		WRITE_BYTE((int)FG_LIGHT_CONE_HALF_ANGLE);
+		MESSAGE_END();
+	}
+	else
+		SendHeadBeam(headAttachment, vecLight, vecSource, beamSprite, beamWidth, fxR, fxG, fxB, FG_LIGHT_BEAM_BRIGHTNESS);
+
+#if FG_LIGHT_CONE_RAYS > 0
+	if (nvg && flBeamLength > 8.0f)
+	{
+		const Vector vecAxis = (vecLight - vecSource).Normalize();
+		const Vector vecRef = (fabs(vecAxis.z) > 0.95f) ? Vector(1, 0, 0) : Vector(0, 0, 1);
+		const Vector vecSide = CrossProduct(vecAxis, vecRef).Normalize();
+		const Vector vecUp2 = CrossProduct(vecSide, vecAxis);
+		const float flRadius = flBeamLength * tan(FG_LIGHT_CONE_HALF_ANGLE * (3.14159265f / 180.0f));
+
+		for (int i = 0; i < FG_LIGHT_CONE_RAYS; i++)
+		{
+			const float flAngle = (2.0f * 3.14159265f * i) / FG_LIGHT_CONE_RAYS;
+			const Vector vecEdge = vecLight + (vecSide * cos(flAngle) + vecUp2 * sin(flAngle)) * flRadius;
+			SendHeadBeam(headAttachment, vecEdge, vecSource, beamSprite,
+				FG_LIGHT_CONE_RAY_WIDTH, fxR, fxG, fxB, FG_LIGHT_CONE_RAY_BRIGHTNESS);
+		}
+	}
+#endif
 
 	MESSAGE_BEGIN(MSG_PVS, SVC_TEMPENTITY, vecLight);
 	WRITE_BYTE(TE_DLIGHT);

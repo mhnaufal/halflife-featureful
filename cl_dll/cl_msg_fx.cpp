@@ -20,6 +20,12 @@
 #include "fx_flags.h"
 #include "particleman.h"
 #include "tex_materials.h"
+#include "triangleapi.h"
+#include "cl_entity.h"
+#include <cmath>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 extern "C"
 {
@@ -174,6 +180,112 @@ int __MsgFunc_MuzzleLight( const char *pszName, int iSize, void *pbuf )
 	}
 
 	return 1;
+}
+
+// Light cones sent by monsters (fgrunt flashlight). Drawn in HUD_DrawTransparentTriangles.
+struct LightCone
+{
+	int lampIndex;
+	Vector end;
+	float r, g, b, alpha;
+	float halfAngle;
+	float die;
+};
+static LightCone g_lightCones[32];
+
+int __MsgFunc_LightCone( const char* pszName, int iSize, void *pbuf )
+{
+	BEGIN_READ( pbuf, iSize );
+	const int lampIndex = READ_SHORT();
+	Vector end;
+	end.x = READ_COORD();
+	end.y = READ_COORD();
+	end.z = READ_COORD();
+	const int r = READ_BYTE();
+	const int g = READ_BYTE();
+	const int b = READ_BYTE();
+	const int a = READ_BYTE();
+	const int halfAngle = READ_BYTE();
+
+	const float now = gEngfuncs.GetClientTime();
+	LightCone* slot = NULL;
+	for (int i = 0; i < 32; i++)
+	{
+		if (g_lightCones[i].lampIndex == lampIndex) { slot = &g_lightCones[i]; break; }
+		if (!slot && g_lightCones[i].die < now) slot = &g_lightCones[i];
+	}
+	if (!slot)
+		return 1;
+
+	slot->lampIndex = lampIndex;
+	slot->end = end;
+	slot->r = r / 255.0f; slot->g = g / 255.0f; slot->b = b / 255.0f;
+	slot->alpha = a / 255.0f;
+	slot->halfAngle = (float)halfAngle;
+	slot->die = now + 0.2f;
+	return 1;
+}
+
+void DrawLightCones()
+{
+	static model_t* white = NULL;
+	if (!white)
+		white = (model_t*)gEngfuncs.GetSpritePointer(SPR_Load("sprites/white.spr"));
+	if (!white)
+		return;
+
+	const float now = gEngfuncs.GetClientTime();
+	triangleapi_t* tri = gEngfuncs.pTriAPI;
+	const int SEG = 20;
+
+	for (int i = 0; i < 32; i++)
+	{
+		LightCone& c = g_lightCones[i];
+		if (c.die < now || c.lampIndex <= 0)
+			continue;
+		cl_entity_t* lamp = gEngfuncs.GetEntityByIndex(c.lampIndex);
+		if (!lamp)
+			continue;
+
+		const Vector start = lamp->origin;
+		Vector axis = c.end - start;
+		const float len = axis.Length();
+		if (len < 8.0f)
+			continue;
+		axis = axis / len;
+		const Vector ref = (fabs(axis.z) > 0.95f) ? Vector(1, 0, 0) : Vector(0, 0, 1);
+		const Vector side = CrossProduct(axis, ref).Normalize();
+		const Vector up = CrossProduct(side, axis);
+		const float radius = len * tan(c.halfAngle * (M_PI / 180.0f));
+		const float lampRadius = 1.5f;
+
+		tri->SpriteTexture(white, 0);
+		tri->RenderMode(kRenderTransAdd);
+		tri->CullFace(TRI_NONE);
+		tri->Begin(TRI_TRIANGLES);
+		for (int s = 0; s < SEG; s++)
+		{
+			const float a0 = 2.0f * M_PI * s / SEG;
+			const float a1 = 2.0f * M_PI * (s + 1) / SEG;
+			const Vector d0 = side * cos(a0) + up * sin(a0);
+			const Vector d1 = side * cos(a1) + up * sin(a1);
+			const Vector n0 = start + d0 * lampRadius, n1 = start + d1 * lampRadius;
+			const Vector f0 = c.end + d0 * radius, f1 = c.end + d1 * radius;
+
+			// bright near the lamp, fading to nothing at the lit spot
+			const float an = c.alpha, af = 0.0f;
+			tri->Color4f(c.r, c.g, c.b, an); tri->TexCoord2f(0, 0); tri->Vertex3fv(n0);
+			tri->Color4f(c.r, c.g, c.b, af); tri->TexCoord2f(0, 1); tri->Vertex3fv(f0);
+			tri->Color4f(c.r, c.g, c.b, af); tri->TexCoord2f(1, 1); tri->Vertex3fv(f1);
+
+			tri->Color4f(c.r, c.g, c.b, an); tri->TexCoord2f(0, 0); tri->Vertex3fv(n0);
+			tri->Color4f(c.r, c.g, c.b, af); tri->TexCoord2f(1, 1); tri->Vertex3fv(f1);
+			tri->Color4f(c.r, c.g, c.b, an); tri->TexCoord2f(1, 0); tri->Vertex3fv(n1);
+		}
+		tri->End();
+		tri->RenderMode(kRenderNormal);
+		tri->CullFace(TRI_FRONT);
+	}
 }
 
 int __MsgFunc_CustomBeam( const char* pszName, int iSize, void *pbuf )
@@ -848,6 +960,7 @@ void HookFXMessages()
 {
 	HOOK_MESSAGE( RandomGibs );
 	HOOK_MESSAGE( MuzzleLight );
+	HOOK_MESSAGE( LightCone );
 	HOOK_MESSAGE( CustomBeam );
 	HOOK_MESSAGE( Sprite );
 	HOOK_MESSAGE( SpriteTrail );

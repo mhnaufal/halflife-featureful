@@ -31,6 +31,7 @@ void CacheFullbrightModels();
 bool m_bCacheFullbrightModels = true;
 
 void UpdateBlowTorchEffect();
+void DrawLightCones();
 
 #include "com_model.h"
 #include "particleman.h"
@@ -199,4 +200,5 @@ void DLLEXPORT HUD_DrawTransparentTriangles()
 	}
 
 	UpdateBlowTorchEffect();
+	DrawLightCones();
 }
