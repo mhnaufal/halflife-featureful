@@ -254,6 +254,7 @@ public:
 
 	// Glow on the lamp + visible beam to the lit spot - see UpdateLightGlow().
 	EHANDLE	m_hLightGlow;
+	EHANDLE	m_hLightGlow2;	// gas mask: second eye
 	Vector	m_vecLastLampPos;
 	float	m_flLastLampTime = 0.0f;
 	int		m_iLightBeamSprite = 0;
@@ -432,6 +433,7 @@ TYPEDESCRIPTION	CHFGrunt::m_SaveData[] =
 	DEFINE_FIELD( CHFGrunt, m_bShoulderLightOn, FIELD_BOOLEAN ),
 	DEFINE_FIELD( CHFGrunt, m_bShoulderLightDark, FIELD_BOOLEAN ),
 	DEFINE_FIELD( CHFGrunt, m_hLightGlow, FIELD_EHANDLE ),
+	DEFINE_FIELD( CHFGrunt, m_hLightGlow2, FIELD_EHANDLE ),
 };
 
 IMPLEMENT_SAVERESTORE( CHFGrunt, CTalkMonster )
@@ -1395,7 +1397,18 @@ bool CHFGrunt::ShouldAnticipateLanding()
 #define FG_FLASHLIGHT_LAMP_FORWARD	2.0f
 #define FG_FLASHLIGHT_LAMP_RIGHT	9.0f
 #define FG_FLASHLIGHT_LAMP_UP		-4.0f
-#define FG_SHOULDER_LIGHT_RANGE			800.0f		// how far the facing beam reaches
+// Helmet / ops mask: lamp on the side of the helmet.
+#define FG_HELMET_LAMP_FORWARD		3.0f
+#define FG_HELMET_LAMP_RIGHT		4.0f
+#define FG_HELMET_LAMP_UP			6.0f
+// Weapon light: just behind the muzzle (attachment 0), along his facing.
+#define FG_WEAPON_LAMP_BACK			6.0f
+// Gas mask eyes, from the head bone.
+#define FG_EYE_FORWARD				5.0f
+#define FG_EYE_SIDE					1.8f
+#define FG_EYE_UP					4.0f
+#define FG_EYE_GLOW_SCALE			0.05f
+#define FG_SHOULDER_LIGHT_RANGE			500.0f		// how far the facing beam reaches
 #define FG_SHOULDER_LIGHT_TILT			0.6f		// downward tilt (~31 degrees): lands ~90 units ahead
 #define FG_SHOULDER_LIGHT_LIFT			8.0f		// keep the light this far off the surface
 #define FG_SHOULDER_LIGHT_RADIUS		120.0f
@@ -1403,9 +1416,9 @@ bool CHFGrunt::ShouldAnticipateLanding()
 
 // Two dlights overlap at any moment, so these are about half the colour you'd want.
 // Flashlight (white) and night vision (green), both lower than the first version.
-#define FG_FLASHLIGHT_R					110
-#define FG_FLASHLIGHT_G					105
-#define FG_FLASHLIGHT_B					90
+#define FG_FLASHLIGHT_R					100
+#define FG_FLASHLIGHT_G					100
+#define FG_FLASHLIGHT_B					100
 #define FG_NVG_R						35
 #define FG_NVG_G						120
 #define FG_NVG_B						45
@@ -1427,7 +1440,7 @@ bool CHFGrunt::ShouldAnticipateLanding()
 // perpendicular to the beam, with radius = beam length * tan(half angle), so the cone keeps
 // the same angle at any distance. Costs one network message per ray, per update.
 // Set FG_LIGHT_CONE_RAYS to 0 for the single beam only.
-#define FG_LIGHT_CONE_ALPHA				60	// flashlight solid cone: opacity at the lamp, 0-255
+#define FG_LIGHT_CONE_ALPHA				95	// flashlight solid cone: opacity at the lamp, 0-255
 #define FG_LIGHT_CONE_RAYS				6
 #define FG_LIGHT_CONE_HALF_ANGLE		14.0f	// degrees
 #define FG_LIGHT_CONE_RAY_WIDTH			25		// in 0.1 units
@@ -1468,6 +1481,48 @@ static void SendHeadBeam(int headAttachment, const Vector& vecEnd, const Vector&
 	MESSAGE_END();
 }
 
+// Which light a head gets:
+//   gas mask            -> two glowing eyes, no beam
+//   ops mask / MP cap   -> helmet lamp
+//   berets, bandanas    -> weapon light (helmet lamp when he has no gun)
+enum { FG_LIGHT_EYES, FG_LIGHT_HELMET, FG_LIGHT_WEAPON };
+static int FGruntLightKind(int head, bool hasGun)
+{
+	switch (head)
+	{
+	case FG_HEAD_MASK: return FG_LIGHT_EYES;
+	case FG_HEAD_SHOTGUN:
+	case FG_HEAD_MP: return FG_LIGHT_HELMET;
+	default: return hasGun ? FG_LIGHT_WEAPON : FG_LIGHT_HELMET;
+	}
+}
+
+static CSprite* CreateLampGlow(const Vector& origin, bool nvg, float scale)
+{
+	CSprite* pSprite = CSprite::SpriteCreate(FG_LIGHT_GLOW_SPRITE, origin);
+	if (!pSprite)
+		return NULL;
+	pSprite->SetTransparency(kRenderGlow,
+		nvg ? FG_NVG_FX_R : FG_FLASHLIGHT_FX_R,
+		nvg ? FG_NVG_FX_G : FG_FLASHLIGHT_FX_G,
+		nvg ? FG_NVG_FX_B : FG_FLASHLIGHT_FX_B,
+		nvg ? FG_NVG_GLOW_BRIGHTNESS : FG_FLASHLIGHT_GLOW_BRIGHTNESS, kRenderFxNoDissipation);
+	pSprite->SetScale(scale);
+	// Free sprite: placed every update and given velocity so the engine moves it smoothly.
+	pSprite->pev->movetype = MOVETYPE_NOCLIP;
+	pSprite->pev->solid = SOLID_NOT;
+	pSprite->pev->spawnflags |= SF_SPRITE_TRANSIT;
+	return pSprite;
+}
+
+static void PlaceLamp(CBaseEntity* pLamp, const Vector& pos, const Vector& vel)
+{
+	if (!pLamp)
+		return;
+	UTIL_SetOrigin(pLamp->pev, pos);
+	pLamp->pev->velocity = vel;
+}
+
 void CHFGrunt::UpdateLightGlow()
 {
 	const bool wanted = m_bShoulderLightDark && IsAlive();
@@ -1477,6 +1532,7 @@ void CHFGrunt::UpdateLightGlow()
 	{
 		if (pGlow)
 			UTIL_RemoveAndClean(m_hLightGlow);
+	UTIL_RemoveAndClean(m_hLightGlow2);
 		return;
 	}
 
@@ -1484,28 +1540,15 @@ void CHFGrunt::UpdateLightGlow()
 		return;
 
 	const bool nvg = (m_iHead == FG_HEAD_MASK);
-
-	CSprite* pSprite = CSprite::SpriteCreate(FG_LIGHT_GLOW_SPRITE, pev->origin);
-	if (!pSprite)
-		return;
-
-	pSprite->SetTransparency(kRenderGlow,
-		nvg ? FG_NVG_FX_R : FG_FLASHLIGHT_FX_R,
-		nvg ? FG_NVG_FX_G : FG_FLASHLIGHT_FX_G,
-		nvg ? FG_NVG_FX_B : FG_FLASHLIGHT_FX_B,
-		nvg ? FG_NVG_GLOW_BRIGHTNESS : FG_FLASHLIGHT_GLOW_BRIGHTNESS, kRenderFxNoDissipation);
-	pSprite->SetScale(FG_LIGHT_GLOW_SCALE);
-	// Free sprite: UpdateShoulderLight() places it and gives it velocity so the engine moves it smoothly.
-	pSprite->pev->movetype = MOVETYPE_NOCLIP;
-	pSprite->pev->solid = SOLID_NOT;
-	pSprite->pev->spawnflags |= SF_SPRITE_TRANSIT;
-
-	m_hLightGlow = pSprite;
+	m_hLightGlow = CreateLampGlow(pev->origin, nvg, nvg ? FG_EYE_GLOW_SCALE : FG_LIGHT_GLOW_SCALE);
+	if (nvg)
+		m_hLightGlow2 = CreateLampGlow(pev->origin, true, FG_EYE_GLOW_SCALE);
 }
 
 void CHFGrunt::UpdateOnRemove()
 {
 	UTIL_RemoveAndClean(m_hLightGlow);
+	UTIL_RemoveAndClean(m_hLightGlow2);
 	CTalkMonster::UpdateOnRemove();
 }
 
@@ -1528,26 +1571,40 @@ void CHFGrunt::UpdateShoulderLight()
 	if (vecAnchor.Length() < 1.0f)
 		vecAnchor = pev->origin + Vector(0, 0, 54); // model has no such attachment
 
-	const bool nvg = (m_iHead == FG_HEAD_MASK);
+	Vector vecGun, vecGunAngles;
+	GetAttachment(0, vecGun, vecGunAngles);
+	const bool hasGun = GetBodygroup(FG_GUN_GROUP) != FG_GUN_NONE && vecGun.Length() > 1.0f;
+	const int kind = FGruntLightKind(m_iHead, hasGun);
+	const bool nvg = (kind == FG_LIGHT_EYES);
 
 	UTIL_MakeVectors(pev->angles);
-	const Vector vecSource = vecAnchor
-		+ gpGlobals->v_forward * (nvg ? FG_NVG_LAMP_FORWARD : FG_FLASHLIGHT_LAMP_FORWARD)
-		+ gpGlobals->v_right * (nvg ? FG_NVG_LAMP_RIGHT : FG_FLASHLIGHT_LAMP_RIGHT)
-		+ gpGlobals->v_up * (nvg ? FG_NVG_LAMP_UP : FG_FLASHLIGHT_LAMP_UP);
+	Vector vecSource;
+	if (kind == FG_LIGHT_WEAPON)	// berets, bandanas: flashlight on the right shoulder
+		vecSource = vecAnchor + gpGlobals->v_forward * FG_FLASHLIGHT_LAMP_FORWARD
+			+ gpGlobals->v_right * FG_FLASHLIGHT_LAMP_RIGHT + gpGlobals->v_up * FG_FLASHLIGHT_LAMP_UP;
+	else if (kind == FG_LIGHT_HELMET)
+		vecSource = vecAnchor + gpGlobals->v_forward * FG_HELMET_LAMP_FORWARD
+			+ gpGlobals->v_right * FG_HELMET_LAMP_RIGHT + gpGlobals->v_up * FG_HELMET_LAMP_UP;
+	else
+		vecSource = vecAnchor + gpGlobals->v_forward * FG_EYE_FORWARD + gpGlobals->v_up * FG_EYE_UP;
 
 	CBaseEntity* pLamp = m_hLightGlow;
-	if (pLamp)
+	const float flDelta = gpGlobals->time - m_flLastLampTime;
+	Vector vecLampVelocity(0, 0, 0);
+	if (m_flLastLampTime > 0.0f && flDelta > 0.001f && flDelta < 0.5f)
+		vecLampVelocity = (vecSource - m_vecLastLampPos) / flDelta;
+	m_vecLastLampPos = vecSource;
+	m_flLastLampTime = gpGlobals->time;
+
+	if (nvg)
 	{
-		const float flDelta = gpGlobals->time - m_flLastLampTime;
-		Vector vecLampVelocity(0, 0, 0);
-		if (m_flLastLampTime > 0.0f && flDelta > 0.001f && flDelta < 0.5f)
-			vecLampVelocity = (vecSource - m_vecLastLampPos) / flDelta;
-		UTIL_SetOrigin(pLamp->pev, vecSource);
-		pLamp->pev->velocity = vecLampVelocity;
-		m_vecLastLampPos = vecSource;
-		m_flLastLampTime = gpGlobals->time;
+		// Gas mask: two glowing eyes. No beam, no cone, no floor light.
+		const Vector vecSide = gpGlobals->v_right * FG_EYE_SIDE;
+		PlaceLamp(pLamp, vecSource - vecSide, vecLampVelocity);
+		PlaceLamp(m_hLightGlow2, vecSource + vecSide, vecLampVelocity);
+		return;
 	}
+	PlaceLamp(pLamp, vecSource, vecLampVelocity);
 
 	Vector vecLight = vecSource;
 	bool found = false;
@@ -2452,6 +2509,7 @@ void CHFGrunt::AlertSound()
 void CHFGrunt::DeathSound()
 {
 	UTIL_RemoveAndClean(m_hLightGlow);
+	UTIL_RemoveAndClean(m_hLightGlow2);
 	EmitSoundScriptTalk(dieSoundScript);
 }
 

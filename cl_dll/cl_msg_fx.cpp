@@ -226,6 +226,16 @@ int __MsgFunc_LightCone( const char* pszName, int iSize, void *pbuf )
 	return 1;
 }
 
+extern Vector v_origin;
+
+// 0 near the eye, 1 from 128 units away, so the cone never washes out the screen up close.
+static float ConeNearFade(const Vector& p)
+{
+	const float d = (p - v_origin).Length();
+	const float f = (d - 16.0f) / 32.0f;
+	return f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+}
+
 void DrawLightCones()
 {
 	static model_t* white = NULL;
@@ -272,15 +282,24 @@ void DrawLightCones()
 			const Vector n0 = start + d0 * lampRadius, n1 = start + d1 * lampRadius;
 			const Vector f0 = c.end + d0 * radius, f1 = c.end + d1 * radius;
 
+			// Soft edges: a face seen edge-on is the silhouette, so it fades out.
+			// e = how much the face's outward direction points at the eye.
+			const Vector mid = (start + c.end) * 0.5f;
+			const Vector toEye = (v_origin - mid).Normalize();
+			const float e0 = fabs(DotProduct(d0, toEye));
+			const float e1 = fabs(DotProduct(d1, toEye));
+
 			// bright near the lamp, fading to nothing at the lit spot
-			const float an = c.alpha, af = 0.0f;
-			tri->Color4f(c.r, c.g, c.b, an); tri->TexCoord2f(0, 0); tri->Vertex3fv(n0);
+			const float an0 = c.alpha * e0 * e0 * ConeNearFade(n0);
+			const float an1 = c.alpha * e1 * e1 * ConeNearFade(n1);
+			const float af = 0.0f;
+			tri->Color4f(c.r, c.g, c.b, an0); tri->TexCoord2f(0, 0); tri->Vertex3fv(n0);
 			tri->Color4f(c.r, c.g, c.b, af); tri->TexCoord2f(0, 1); tri->Vertex3fv(f0);
 			tri->Color4f(c.r, c.g, c.b, af); tri->TexCoord2f(1, 1); tri->Vertex3fv(f1);
 
-			tri->Color4f(c.r, c.g, c.b, an); tri->TexCoord2f(0, 0); tri->Vertex3fv(n0);
+			tri->Color4f(c.r, c.g, c.b, an0); tri->TexCoord2f(0, 0); tri->Vertex3fv(n0);
 			tri->Color4f(c.r, c.g, c.b, af); tri->TexCoord2f(1, 1); tri->Vertex3fv(f1);
-			tri->Color4f(c.r, c.g, c.b, an); tri->TexCoord2f(1, 0); tri->Vertex3fv(n1);
+			tri->Color4f(c.r, c.g, c.b, an1); tri->TexCoord2f(1, 0); tri->Vertex3fv(n1);
 		}
 		tri->End();
 		tri->RenderMode(kRenderNormal);
