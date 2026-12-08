@@ -189,6 +189,9 @@ struct LightCone
 	Vector end;
 	float r, g, b, alpha;
 	float halfAngle;
+	float glowSize;		// world units
+	float intensity;	// 0-1: scales the cone, the floor light and the glow
+	bool glowOnly;		// nothing to light: draw only the glow
 	float die;
 };
 static LightCone g_lightCones[32];
@@ -206,6 +209,9 @@ int __MsgFunc_LightCone( const char* pszName, int iSize, void *pbuf )
 	const int b = READ_BYTE();
 	const int a = READ_BYTE();
 	const int halfAngle = READ_BYTE();
+	const int glowSize = READ_BYTE();
+	const int intensity = READ_BYTE();
+	const int flags = READ_BYTE();
 
 	const float now = gEngfuncs.GetClientTime();
 	LightCone* slot = NULL;
@@ -222,18 +228,95 @@ int __MsgFunc_LightCone( const char* pszName, int iSize, void *pbuf )
 	slot->r = r / 255.0f; slot->g = g / 255.0f; slot->b = b / 255.0f;
 	slot->alpha = a / 255.0f;
 	slot->halfAngle = (float)halfAngle;
+	slot->glowSize = glowSize / 4.0f;
+	slot->intensity = intensity / 255.0f;
+	slot->glowOnly = (flags & 1) != 0;
 	slot->die = now + 0.2f;
 	return 1;
 }
 
-extern Vector v_origin;
+extern Vector v_origin, v_angles;
 
-// 0 near the eye, 1 from 128 units away, so the cone never washes out the screen up close.
+// Cone tuning. The cone is a ring of CONE_SIDES points, drawn in CONE_SLICES slices from the
+// lamp to the lit spot. Slices are spaced by t*t, so they are closer together near the lamp,
+// where the cone changes most.
+#define CONE_SIDES			16
+#define CONE_SLICES			8
+#define CONE_TIP_RADIUS		1.5f
+#define CONE_NEAR_START		16.0f	// a vertex closer to the eye than this is invisible
+#define CONE_NEAR_RANGE		96.0f	// ...and fully visible this much further away
+
+// Lamp glow: a camera-facing sprite on the lamp. Drawn here, with depth testing, so other models
+// hide it. (An engine glow sprite shows through models.)
+#define GLOW_SPRITE				"sprites/glow02.spr"
+#define GLOW_BRIGHTNESS			0.9f
+#define GLOW_TOWARD_EYE			3.0f	// move it this far towards the eye, out of the model it sits on
+
+// Floor light: one dynamic light per lamp, at the lit spot.
+#define FLOOR_LIGHT_BASE_RADIUS	90.0f
+#define FLOOR_LIGHT_RADIUS_PER_UNIT	0.25f	// plus this much per unit of beam length
+#define FLOOR_LIGHT_MAX_LENGTH		420.0f	// beam length at which the light is dimmest
+#define FLOOR_LIGHT_FAR_DIM			0.6f	// how much dimmer it is at that length
+#define FLOOR_LIGHT_GAIN			0.3f	// overall brightness. Raise it for a brighter pool.
+#define FLOOR_LIGHT_KEY_BASE		0x4000	// dynamic light key = this + lamp entity index
+#define FLOOR_LIGHT_LIFE			0.05f
+#define FLOOR_LIGHT_BACKOFF			8.0f	// keep the light this far off the surface
+
+// 0 right at the eye, 1 from CONE_NEAR_START + CONE_NEAR_RANGE away.
 static float ConeNearFade(const Vector& p)
 {
 	const float d = (p - v_origin).Length();
-	const float f = (d - 16.0f) / 32.0f;
+	const float f = (d - CONE_NEAR_START) / CONE_NEAR_RANGE;
 	return f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+}
+
+static void UpdateFloorLight(const LightCone& c, const Vector& start, const Vector& axis, float len)
+{
+	dlight_t* dl = gEngfuncs.pEfxAPI->CL_AllocDlight(FLOOR_LIGHT_KEY_BASE + c.lampIndex);
+	if (!dl)
+		return;
+
+	float farFrac = len / FLOOR_LIGHT_MAX_LENGTH;
+	farFrac = farFrac < 0.0f ? 0.0f : (farFrac > 1.0f ? 1.0f : farFrac);
+	const float brightness = (1.0f - FLOOR_LIGHT_FAR_DIM * farFrac) * FLOOR_LIGHT_GAIN * c.intensity * 255.0f;
+
+	dl->origin = c.end - axis * FLOOR_LIGHT_BACKOFF;
+	dl->radius = FLOOR_LIGHT_BASE_RADIUS + FLOOR_LIGHT_RADIUS_PER_UNIT * len;
+	dl->color.r = (byte)(c.r * brightness);
+	dl->color.g = (byte)(c.g * brightness);
+	dl->color.b = (byte)(c.b * brightness);
+	dl->die = gEngfuncs.GetClientTime() + FLOOR_LIGHT_LIFE;
+	dl->decay = 0.0f;
+}
+
+static void DrawLampGlow(const LightCone& c, const Vector& lampPos, model_t* glowTexture)
+{
+	if (c.glowSize <= 0.0f || c.intensity <= 0.0f)
+		return;
+
+	Vector forward, right, up;
+	AngleVectors(v_angles, forward, right, up);
+
+	const Vector center = lampPos + (v_origin - lampPos).Normalize() * GLOW_TOWARD_EYE;
+	const float half = c.glowSize * 0.5f;
+	const float a = GLOW_BRIGHTNESS * c.intensity * ConeNearFade(center);
+	if (a <= 0.0f)
+		return;
+
+	const Vector r = right * half, u = up * half;
+	triangleapi_t* tri = gEngfuncs.pTriAPI;
+	tri->SpriteTexture(glowTexture, 0);
+	tri->RenderMode(kRenderTransAdd);
+	tri->CullFace(TRI_NONE);
+	tri->Begin(TRI_QUADS);
+	tri->Color4f(c.r, c.g, c.b, a);
+	tri->TexCoord2f(0, 0); tri->Vertex3fv(center - r + u);
+	tri->TexCoord2f(0, 1); tri->Vertex3fv(center - r - u);
+	tri->TexCoord2f(1, 1); tri->Vertex3fv(center + r - u);
+	tri->TexCoord2f(1, 0); tri->Vertex3fv(center + r + u);
+	tri->End();
+	tri->RenderMode(kRenderNormal);
+	tri->CullFace(TRI_FRONT);
 }
 
 void DrawLightCones()
@@ -243,10 +326,12 @@ void DrawLightCones()
 		white = (model_t*)gEngfuncs.GetSpritePointer(SPR_Load("sprites/white.spr"));
 	if (!white)
 		return;
+	static model_t* glowTexture = NULL;
+	if (!glowTexture)
+		glowTexture = (model_t*)gEngfuncs.GetSpritePointer(SPR_Load(GLOW_SPRITE));
 
 	const float now = gEngfuncs.GetClientTime();
 	triangleapi_t* tri = gEngfuncs.pTriAPI;
-	const int SEG = 20;
 
 	for (int i = 0; i < 32; i++)
 	{
@@ -258,48 +343,65 @@ void DrawLightCones()
 			continue;
 
 		const Vector start = lamp->origin;
+		if (glowTexture)
+			DrawLampGlow(c, start, glowTexture);
+		if (c.glowOnly)
+			continue;
+
 		Vector axis = c.end - start;
 		const float len = axis.Length();
 		if (len < 8.0f)
 			continue;
 		axis = axis / len;
+
+		UpdateFloorLight(c, start, axis, len);
+
 		const Vector ref = (fabs(axis.z) > 0.95f) ? Vector(1, 0, 0) : Vector(0, 0, 1);
 		const Vector side = CrossProduct(axis, ref).Normalize();
 		const Vector up = CrossProduct(side, axis);
-		const float radius = len * tan(c.halfAngle * (M_PI / 180.0f));
-		const float lampRadius = 1.5f;
+		const float endRadius = len * tan(c.halfAngle * (M_PI / 180.0f));
+
+		// Ring points and their opacity, slice by slice.
+		Vector pos[CONE_SLICES + 1][CONE_SIDES + 1];
+		float alpha[CONE_SLICES + 1][CONE_SIDES + 1];
+
+		for (int k = 0; k <= CONE_SLICES; k++)
+		{
+			const float t = (float)k / CONE_SLICES;
+			const Vector center = start + axis * (t * t * len);
+			const float radius = CONE_TIP_RADIUS + (endRadius - CONE_TIP_RADIUS) * t * t;
+
+			for (int s = 0; s <= CONE_SIDES; s++)
+			{
+				const float a = 2.0f * M_PI * s / CONE_SIDES;
+				const Vector dir = side * cos(a) + up * sin(a);
+				pos[k][s] = center + dir * radius;
+
+				// A point on the silhouette (its outward direction at right angles to the view)
+				// fades out, so the cone has soft edges instead of a hard outline.
+				const Vector toEye = (v_origin - pos[k][s]).Normalize();
+				const float facing = fabs(DotProduct(dir, toEye));
+				alpha[k][s] = c.alpha * c.intensity * (1.0f - t) * facing * facing * ConeNearFade(pos[k][s]);
+			}
+		}
 
 		tri->SpriteTexture(white, 0);
 		tri->RenderMode(kRenderTransAdd);
 		tri->CullFace(TRI_NONE);
 		tri->Begin(TRI_TRIANGLES);
-		for (int s = 0; s < SEG; s++)
+		for (int k = 0; k < CONE_SLICES; k++)
 		{
-			const float a0 = 2.0f * M_PI * s / SEG;
-			const float a1 = 2.0f * M_PI * (s + 1) / SEG;
-			const Vector d0 = side * cos(a0) + up * sin(a0);
-			const Vector d1 = side * cos(a1) + up * sin(a1);
-			const Vector n0 = start + d0 * lampRadius, n1 = start + d1 * lampRadius;
-			const Vector f0 = c.end + d0 * radius, f1 = c.end + d1 * radius;
-
-			// Soft edges: a face seen edge-on is the silhouette, so it fades out.
-			// e = how much the face's outward direction points at the eye.
-			const Vector mid = (start + c.end) * 0.5f;
-			const Vector toEye = (v_origin - mid).Normalize();
-			const float e0 = fabs(DotProduct(d0, toEye));
-			const float e1 = fabs(DotProduct(d1, toEye));
-
-			// bright near the lamp, fading to nothing at the lit spot
-			const float an0 = c.alpha * e0 * e0 * ConeNearFade(n0);
-			const float an1 = c.alpha * e1 * e1 * ConeNearFade(n1);
-			const float af = 0.0f;
-			tri->Color4f(c.r, c.g, c.b, an0); tri->TexCoord2f(0, 0); tri->Vertex3fv(n0);
-			tri->Color4f(c.r, c.g, c.b, af); tri->TexCoord2f(0, 1); tri->Vertex3fv(f0);
-			tri->Color4f(c.r, c.g, c.b, af); tri->TexCoord2f(1, 1); tri->Vertex3fv(f1);
-
-			tri->Color4f(c.r, c.g, c.b, an0); tri->TexCoord2f(0, 0); tri->Vertex3fv(n0);
-			tri->Color4f(c.r, c.g, c.b, af); tri->TexCoord2f(1, 1); tri->Vertex3fv(f1);
-			tri->Color4f(c.r, c.g, c.b, an1); tri->TexCoord2f(1, 0); tri->Vertex3fv(n1);
+			for (int s = 0; s < CONE_SIDES; s++)
+			{
+				const int v[6][2] = {{k, s}, {k + 1, s}, {k + 1, s + 1}, {k, s}, {k + 1, s + 1}, {k, s + 1}};
+				for (int n = 0; n < 6; n++)
+				{
+					const int kk = v[n][0], ss = v[n][1];
+					tri->Color4f(c.r, c.g, c.b, alpha[kk][ss]);
+					tri->TexCoord2f(0.5f, 0.5f);
+					tri->Vertex3fv(pos[kk][ss]);
+				}
+			}
 		}
 		tri->End();
 		tri->RenderMode(kRenderNormal);
